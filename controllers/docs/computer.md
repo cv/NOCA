@@ -502,3 +502,65 @@ See [physical-input ownership and cleanup](../computer_controller/docs/input-con
 - `core/states.py`, `core/artifacts.py`, `core/root_registry.py`: bounded observations and identity.
 - `core/semantic_worker.py`, `services/semantic.py`: semantic worker and observation lifecycle.
 - `platforms/`: platform providers; `services/input_controller.py`: native event submission.
+
+## Independent clients on a standalone desktop
+
+On Linux, the computer controller can share one private token file across
+independent clients. The helper below runs locally as the controller owner
+from the repository's `agent/` directory. It needs no running agent, model,
+VM credentials or managed sandbox. Use the same account for file updates and
+the controller. Keep this registry separate from browser and terminal services.
+
+```bash
+cd agent
+uv sync --frozen
+umask 077
+private="$HOME/.config/noca-desktop"
+mkdir -p "$private"
+export NOCA_SERVICE_AUTH_TOKEN_FILE="$private/computer.tokens"
+credential() {
+  uv run --frozen python -m noca_agent.desktop_credentials \
+    --token-file "$NOCA_SERVICE_AUTH_TOKEN_FILE" "$@"
+}
+alice=$(credential issue --out "$private/alice.secret")
+bob=$(credential issue --out "$private/bob.secret")
+```
+
+For an existing standalone controller, set `NOCA_SERVICE_AUTH_TOKEN_FILE` to
+its current private file instead. The helper adds a `sha256:` verifier and
+`computer.observe.visual` scope per client. It preserves other entries and
+prints only the fingerprint used for administration. Save each fingerprint.
+The file and its directory must be owner-only. Use a local filesystem and
+avoid concurrent manual edits. The helper locks the directory and atomically
+replaces the registry. Mount the directory if using containers so updates are
+visible. For new verifier-only registries use
+`NOCA_SERVICE_CREDENTIAL_FORMAT=sha256-v1` on the controller. This setting
+disables any existing plaintext credentials.
+
+Start the computer controller with [TLS and the registry](deployment.md).
+Give clients the HTTPS endpoint, certificate hostname and public CA certificate.
+Deliver each new secret file separately through a protected channel into its
+client's secret store. Use the file's trimmed contents as a bearer token. Never
+send the registry, TLS key or secret in connection metadata. The controller
+checks credentials on every request. Each client can list windows and take
+screenshots, including sensitive content on that desktop. Neither can send
+input. Do not pass `issue --allow-input` to an observer. This explicit option
+adds `computer.act.visual`, which permits direct state-bound visual actions.
+
+```bash
+alice=$(credential rotate "$alice" --out "$private/alice-next.secret")
+credential revoke "$bob"
+```
+
+Rotation requires a fresh output path, preserves scopes and invalidates the
+old token immediately for new requests. Deliver the new secret and take fresh
+observations because retained states belong to the old principal. Revocation
+removes only that client's verifier. Neither operation cancels in-flight work
+or erases delivered copies. Remove retired copies from secret stores and disk.
+
+These credentials belong to that standalone registry. They survive a restart
+or refresh that preserves the file. A replacement registry must be provisioned
+again. Do not clone a registry across targets. Unlinking a managed sandbox
+does not revoke these grants. On retirement, stop the service, revoke clients
+and remove the registry and private TLS material. This workflow does not
+modify managed NOCA VM or sandbox credentials.
