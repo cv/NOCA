@@ -90,6 +90,19 @@ def test_observe_focus_and_selected_windows(controller, registry):
         assert calls[-1].url.path == "/artifacts/artifact_test"
 
 
+def test_untitled_window_can_be_listed_and_captured(controller, registry):
+    roots, _, service = controller
+    del roots[0]["title"]
+    with connect(registry, service) as client:
+        windows = tool(client, "list_windows")["structuredContent"]["windows"]
+        assert windows == [
+            {"root_id": "one", "title": None, "focused": True},
+            {"root_id": "two", "title": "Calculator", "focused": False},
+        ]
+        capture = tool(client, "window_screenshot", root_id="one")
+        assert capture["structuredContent"]["root_id"] == "one"
+
+
 def test_denies_mutations_and_unknown_roots(controller, registry):
     _, calls, service = controller
     with connect(registry, service) as client:
@@ -121,14 +134,17 @@ def test_refuse_plain_http_controller(registry):
                    hosts=["desktop-mcp"])
 
 
+@pytest.mark.parametrize("title", ["Editor", None])
 def test_input_needs_explicit_approval_and_preserves_controller_checks(
-    controller, registry, tmp_path, capsys,
+    controller, registry, tmp_path, capsys, title,
 ):
     from concurrent.futures import ThreadPoolExecutor
     import time
     from noca_agent.desktop_mcp import main
 
     roots, calls, observe = controller
+    if title is None:
+        del roots[0]["title"]
     registry.unlink()
     registry.with_name("client").unlink()
     credentials.main(["--token-file", str(registry), "issue", "--allow-input",
@@ -162,7 +178,7 @@ def test_input_needs_explicit_approval_and_preserves_controller_checks(
             time.sleep(0.01)
         main(["pending", str(approvals)])
         request = json.loads(capsys.readouterr().out)
-        assert request["text"] == "42" and request["title"] == "Editor"
+        assert request["text"] == "42" and request["title"] == title
         assert request["root_id"] == "one" and request["state_id"] == "state_test"
         assert backend.read_text().strip() not in json.dumps(request)
         main([command, str(approvals), request["id"]])

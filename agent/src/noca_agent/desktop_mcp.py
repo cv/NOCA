@@ -80,7 +80,7 @@ class _Bearer:
 async def _windows(interaction):
     listing = await interaction.accessibility("windows", limit=200)
     return [
-        {key: root[key] for key in ("root_id", "title", "focused")}
+        {"root_id": root["root_id"], "title": root.get("title"), "focused": root["focused"]}
         for root in listing["data"]["roots"] if "visual_observe" in root["capabilities"]
     ]
 
