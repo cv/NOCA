@@ -119,3 +119,129 @@ def test_refuse_plain_http_controller(registry):
     with pytest.raises(ValueError):
         create_app(controller="http://desktop", ca_file=None, token_file=registry,
                    hosts=["desktop-mcp"])
+
+
+def test_input_needs_explicit_approval_and_preserves_controller_checks(
+    controller, registry, tmp_path, capsys,
+):
+    from concurrent.futures import ThreadPoolExecutor
+    import time
+    from noca_agent.desktop_mcp import main
+
+    roots, calls, observe = controller
+    registry.unlink()
+    registry.with_name("client").unlink()
+    credentials.main(["--token-file", str(registry), "issue", "--allow-input",
+                      "--out", str(registry.with_name("client"))])
+    backend = tmp_path / "backend"
+    credentials.main(["--token-file", str(tmp_path / "controller"), "issue",
+                      "--allow-input", "--out", str(backend)])
+    capsys.readouterr()
+    approvals = tmp_path / "requests"
+    approvals.mkdir(mode=0o700)
+    mutations = []
+
+    def service(request):
+        assert request.headers["authorization"] == "Bearer " + backend.read_text().strip()
+        if request.url.path != "/actions":
+            return observe(request)
+        mutations.append(json.loads(request.content))
+        if len(mutations) == 1:
+            return httpx2.Response(409, json={"ok": False, "error": {"code": "state_stale"}})
+        return httpx2.Response(200, json={"ok": True, "data": {
+            "results": [{"dispatched": True, "execution": {"status": "dispatched"},
+                         "cleanup": {"status": "not_needed"}}],
+        }})
+
+    def type_text(client, text="42"):
+        return tool(client, "type_text", state_id="state_test", text=text)
+
+    def decide(command):
+        deadline = time.monotonic() + 3
+        while not list(approvals.glob("*.pending")) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        main(["pending", str(approvals)])
+        request = json.loads(capsys.readouterr().out)
+        assert request["text"] == "42" and request["title"] == "Editor"
+        assert request["root_id"] == "one" and request["state_id"] == "state_test"
+        assert backend.read_text().strip() not in json.dumps(request)
+        main([command, str(approvals), request["id"]])
+
+    with connect(registry, service, approval_dir=approvals, controller_token=backend) as client:
+        assert "type_text" in {t["name"] for t in rpc(client)["tools"]}
+        assert type_text(client)["isError"]
+        assert not calls
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            for mode in ("deny", "focus_change", "stale", "dispatch", "revoke"):
+                roots[0]["focused"] = True
+                assert not tool(client, "window_screenshot", root_id="one").get("isError")
+                assert type_text(client, "42\n")["isError"]
+                future = workers.submit(type_text, client)
+                if mode == "focus_change":
+                    roots[0]["focused"] = False
+                if mode == "revoke":
+                    deadline = time.monotonic() + 3
+                    while not list(approvals.glob("*.pending")) and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    registry.unlink()
+                decide("deny" if mode == "deny" else "approve")
+                result = future.result(timeout=3)
+                if mode == "dispatch":
+                    assert result["structuredContent"]["execution"] == "dispatched"
+                    assert type_text(client)["isError"]
+                else:
+                    assert result["isError"]
+                assert not list(approvals.iterdir())
+    assert len(mutations) == 2
+    for mutation in mutations:
+        assert mutation["state_id"] == "state_test"
+        action, = mutation["actions"]
+        assert action["target"] == {"focused": True} and action["text"] == "42"
+        assert mutation["idempotency_key"]
+
+
+def test_authorized_server_refuses_observer_and_mixed_registry(controller, registry, tmp_path):
+    _, calls, service = controller
+    backend = tmp_path / "backend"
+    credentials.main(["--token-file", str(tmp_path / "controller"), "issue",
+                      "--allow-input", "--out", str(backend)])
+    options = {"approval_dir": tmp_path, "controller_token": backend}
+    with connect(registry, service, **options) as client:
+        assert client.post("/mcp").status_code == 401
+        registry.write_text(registry.read_text().replace(credentials.OBSERVE, credentials.INPUT))
+        credentials.main(["--token-file", str(registry), "issue", "--allow-input",
+                          "--out", str(tmp_path / "another")])
+        assert client.post("/mcp").status_code == 401
+        assert not calls
+
+
+def test_no_partial_or_shared_input_configuration(controller, registry, tmp_path):
+    _, calls, service = controller
+    with pytest.raises(ValueError):
+        connect(registry, service, approval_dir=tmp_path)
+    registry.write_text(registry.read_text().replace(credentials.OBSERVE, credentials.INPUT))
+    with connect(registry, service, approval_dir=tmp_path, controller_token=tmp_path / "client") as client:
+        assert tool(client, "list_windows")["isError"]
+        assert not calls
+
+
+def test_expired_state_never_reaches_approval(controller, registry, tmp_path):
+    _, calls, service = controller
+    registry.write_text(registry.read_text().replace(credentials.OBSERVE, credentials.INPUT))
+    backend = tmp_path / "backend"
+    credentials.main(["--token-file", str(tmp_path / "controller"), "issue",
+                      "--allow-input", "--out", str(backend)])
+
+    def expired(request):
+        response = service(request)
+        if request.url.path != "/screenshot/":
+            return response
+        body = response.json()
+        body["data"]["state"]["header"]["expires_at"] = "2020-01-01T00:00:00Z"
+        return httpx2.Response(200, json=body)
+
+    with connect(registry, expired, approval_dir=tmp_path, controller_token=backend) as client:
+        assert tool(client, "window_screenshot", root_id="one")["structuredContent"]
+        assert tool(client, "type_text", state_id="state_test", text="42")["isError"]
+        assert all(r.method == "GET" for r in calls)
+        assert not list(tmp_path.glob("*.pending"))

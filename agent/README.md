@@ -212,7 +212,7 @@ Trust the MCP certificate's public CA, verify the hostname and supply
 store. The server listens only on IPv4 loopback. It accepts Host headers for
 localhost and 127.0.0.1 on the selected port. For a trusted tunnel add
 `--allowed-host desktop.example:8443` and a matching certificate. Browser
-origins are refused. Use the controller's system trust roots by omitting
+origins are refused. Use the system trust roots for the controller by omitting
 `--ca-file`. TLS verification is mandatory on both hops.
 
 - `list_windows({})` returns up to 200 visual windows with `root_id`, `title`
@@ -228,3 +228,63 @@ authorization and principal checks for both captures and private artifacts.
 Revocation takes effect on the next request. Anyone holding an observer token
 can use the controller's full visual observation scope if they can reach that
 controller. Keep the backend private and use an isolated desktop.
+
+### Optional input with local approval
+
+Run a separate MCP process if a single client needs to request a short
+typing action on a disposable desktop. Keep the controller credential and
+approval directory on the trusted host, outside the client sandbox. The
+controller credential permits direct input. Give the client only a fresh
+MCP credential in a **separate** registry that the controller never reads.
+
+With the standalone registry from the previous example, run from `agent/`:
+
+```bash
+umask 077
+private="$HOME/.config/noca-desktop"
+mkdir -m 700 "$private/approvals"
+desktop() {
+  uv run --frozen --extra desktop python -m "noca_agent.desktop_$1" "${@:2}"
+}
+backend=$(desktop credentials --token-file "$NOCA_SERVICE_AUTH_TOKEN_FILE" \
+  issue --allow-input --out "$private/backend.secret")
+client=$(desktop credentials --token-file "$private/input.tokens" \
+  issue --allow-input --out "$private/input-client.secret")
+desktop mcp serve --port 8444 --controller https://localhost:8000 \
+  --ca-file /private/controller-ca.pem --cert /private/mcp-cert.pem \
+  --key /private/mcp-key.pem --token-file "$private/input.tokens" \
+  --controller-token "$private/backend.secret" --approval-dir "$private/approvals"
+```
+
+Record both fingerprints. The input registry must contain exactly one
+credential. The client connects to `https://localhost:8444/mcp` with
+`input-client.secret`. Capture the focused window using this endpoint, then
+call `type_text({"state_id":"...", "text":"42"})` with the returned state.
+Only 1–80 printable ASCII characters are accepted. A short string can still
+cause harm in a terminal, shortcut handler or password field. Inspect the
+actual desktop before deciding.
+
+In a separate trusted terminal in `agent/`, inspect pending requests. Review
+the controller, title, root, client fingerprint, state and complete text.
+Use the exact request ID for one decision. Never expose the approval CLI
+or directory to the client.
+
+```bash
+requests="$HOME/.config/noca-desktop/approvals"
+uv run --frozen --extra desktop python -m noca_agent.desktop_mcp pending "$requests"
+# Set id to the reviewed request ID. Replace approve with deny to refuse.
+uv run --frozen --extra desktop python -m noca_agent.desktop_mcp approve "$requests" "$id"
+```
+
+The server waits up to 20 seconds or until state expiry, whichever comes
+first. Each request consumes the focused capture. A denial, timeout, changed
+target or revoked client prevents dispatch. Approval allows a single
+state-bound `/actions` request. The controller checks the principal, focus
+and state again. A dispatched result does not prove the intended effect.
+Observe again and inspect any uncertain outcome before deciding on another
+action. Pending records contain plaintext and are removed when the call
+finishes. Remove any files left by a crash before restarting.
+
+To withdraw access, revoke the client fingerprint in `input.tokens`. On
+retirement also revoke the backend fingerprint in the controller registry
+and remove both secrets. A request already sent to the controller may finish.

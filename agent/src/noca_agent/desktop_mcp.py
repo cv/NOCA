@@ -19,7 +19,9 @@ import uvicorn
 
 from .clients import ServiceClients, ServiceError, tls_context
 from .config import ServiceSettings, Settings, http_url
-from .desktop_credentials import OBSERVE, fingerprint, grant, read_tokens
+from .desktop_approval import Approval, decide
+from .desktop_credentials import INPUT, OBSERVE, fingerprint, grant, read_tokens, require_private
+from .interaction_models import TypeText
 
 
 def _tool(name, description, **properties):
@@ -27,7 +29,7 @@ def _tool(name, description, **properties):
         name=name, description=description,
         input_schema={"type": "object", "properties": properties,
                       "required": list(properties), "additionalProperties": False},
-        annotations=types.ToolAnnotations(read_only_hint=True),
+        annotations=types.ToolAnnotations(read_only_hint=name != "type_text"),
     )
 
 
@@ -42,10 +44,21 @@ def _error(message):
     return types.CallToolResult(content=[types.TextContent(text=message)], is_error=True)
 
 
+def _admit(token_file, identifier, allow_input):
+    lines = read_tokens(token_file)
+    _, scopes = grant(lines, identifier)
+    if allow_input:
+        if scopes != INPUT or len(lines) != 1:
+            raise ValueError("Use a dedicated single-client input registry")
+    elif scopes != OBSERVE:
+        raise ValueError("Observer scope required")
+
+
 class _Bearer:
     """Authenticate every HTTP request, including discovery and notifications."""
 
-    def __init__(self, app, token_file):
+    def __init__(self, app, token_file, allow_input):
+        self.allow_input = allow_input
         self.app = app
         self.token_file = token_file
 
@@ -57,39 +70,65 @@ class _Bearer:
                 scheme, _, token = header.partition(" ")
                 if scheme != "Bearer" or not token:
                     raise ValueError
-                _, scopes = grant(read_tokens(self.token_file), fingerprint(token))
-                if scopes != OBSERVE:
-                    raise ValueError
+                _admit(self.token_file, fingerprint(token), self.allow_input)
             except (OSError, ValueError):
                 response = Response(status_code=401, headers={"WWW-Authenticate": "Bearer"})
                 return await response(scope, receive, send)
         await self.app(scope, receive, send)
 
 
-async def _observe(interaction, name, arguments):
+async def _windows(interaction):
     listing = await interaction.accessibility("windows", limit=200)
-    windows = [
+    return [
         {key: root[key] for key in ("root_id", "title", "focused")}
         for root in listing["data"]["roots"] if "visual_observe" in root["capabilities"]
     ]
+
+
+async def _observe(interaction, name, arguments, approval, identifier):
+    windows = await _windows(interaction)
     if name == "list_windows":
         return _result({"windows": windows})
 
     selected = arguments["root_id"]
-    if not any(window["root_id"] == selected for window in windows):
+    window = next((w for w in windows if w["root_id"] == selected), None)
+    if not window:
         return _error("Select a visual window returned by list_windows.")
     capture = await interaction.computer(root_id=selected)
     state = capture["data"]["state"]
     header = state["header"]
     if header["root_id"] != selected or not state.get("screenshot"):
         return _error("Window capture unavailable. List windows and observe again.")
+    if approval:
+        approval.remember(header, window, identifier)
     return _result({
         **{key: header[key] for key in ("root_id", "state_id", "expires_at")},
         "geometry": state["geometry"],
     }, state["screenshot"])
 
 
-def create_app(*, controller, ca_file, token_file, hosts, transport=None):
+async def _type_text(interaction, arguments, controller, token_file, identifier, approval):
+    request = await approval.request(controller, identifier, **arguments)
+    if not request:
+        return _error("Approval denied, unavailable or expired. Capture the focused window again.")
+    target = {key: request[key] for key in ("root_id", "title", "focused")}
+    if target not in await _windows(interaction):
+        return _error("The target changed. No input was sent.")
+    # A revocation or rotation while awaiting the operator invalidates approval.
+    _admit(token_file, identifier, True)
+    action = TypeText(action="type_text", target={"focused": True}, text=request["text"])
+    result = await interaction.computer_action(
+        request["state_id"], [action], idempotency_key=request["id"],
+    )
+    outcome, = result["data"]["results"]
+    if (outcome["execution"]["status"] != "dispatched" or not outcome["dispatched"]
+            or outcome["cleanup"]["status"] not in ("not_needed", "completed")):
+        return _error("Dispatch or cleanup incomplete. Inspect the desktop before any retry.")
+    return _result({"execution": "dispatched", "state_id": request["state_id"]})
+
+
+def create_app(*, controller, ca_file, token_file, hosts, transport=None,
+               approval_dir=None, controller_token=None):
     controller = http_url(controller)
     if not controller or not controller.startswith("https://"):
         raise ValueError("The computer controller requires HTTPS")
@@ -99,6 +138,16 @@ def create_app(*, controller, ca_file, token_file, hosts, transport=None):
         _tool("window_screenshot", "Capture a selected window using its exact list_windows root_id.",
               root_id={"type": "string", "minLength": 1, "maxLength": 256}),
     ]
+    if (approval_dir is None) != (controller_token is None):
+        raise ValueError("Input mode needs both a private approval directory and controller token")
+    approval = Approval(approval_dir) if approval_dir is not None else None
+    if approval:
+        require_private(controller_token)
+        tools.append(_tool(
+            "type_text", "Request owner approval to type into the last captured focused window.",
+            state_id={"type": "string", "minLength": 1, "maxLength": 256},
+            text={"type": "string", "minLength": 1, "maxLength": 80, "not": {"pattern": "[^ -~]"}},
+        ))
     schemas = {tool.name: Draft202012Validator(tool.input_schema) for tool in tools}
 
     async def discover(context, params):
@@ -110,22 +159,34 @@ def create_app(*, controller, ca_file, token_file, hosts, transport=None):
         if not schema or not schema.is_valid(arguments):
             return _error("Unsupported desktop tool or invalid arguments.")
         token = context.request.headers["authorization"].removeprefix("Bearer ")
+        identifier = fingerprint(token)
+        if approval:
+            try:
+                require_private(controller_token)
+                token = controller_token.read_text(encoding="ascii").strip()
+                if not token or fingerprint(token) == identifier:
+                    raise ValueError
+            except (ValueError, OSError):
+                return _error("A separate controller credential is required.")
         settings = Settings(services=ServiceSettings(
             computer_use_url=controller, auth_token=token, ca_file=ca_file,
         ))
         try:
             connection = transport or httpx2.AsyncHTTPTransport(verify=trust, trust_env=False)
             async with ServiceClients(settings, transport=connection) as clients:
-                return await _observe(clients.interaction, params.name, arguments)
-        except (ServiceError, ModelRetry, KeyError, TypeError):
-            return _error("Cannot observe window. Check credentials and take a fresh observation.")
+                if approval and params.name == "type_text":
+                    return await _type_text(clients.interaction, arguments, controller,
+                                            token_file, identifier, approval)
+                return await _observe(clients.interaction, params.name, arguments, approval, identifier)
+        except (ServiceError, ModelRetry, KeyError, TypeError, ValueError, OSError):
+            return _error("Desktop request failed. Inspect fresh state before any retry.")
 
     server = Server("NOCA desktop", on_list_tools=discover, on_call_tool=call)
     app = server.streamable_http_app(
         stateless_http=True, json_response=True, max_request_body_size=64 * 1024,
         transport_security=TransportSecuritySettings(allowed_hosts=hosts),
     )
-    app.add_middleware(_Bearer, token_file=token_file)
+    app.add_middleware(_Bearer, token_file=token_file, allow_input=bool(approval))
     return app
 
 
@@ -140,10 +201,24 @@ def main(argv=None):
     serve.add_argument("--key", required=True)
     serve.add_argument("--port", type=int, default=8443)
     serve.add_argument("--allowed-host", action="append", default=[])
+    serve.add_argument("--approval-dir", type=Path)
+    serve.add_argument("--controller-token", type=Path)
+    for name in ("pending", "approve", "deny"):
+        command = commands.add_parser(name)
+        command.add_argument("directory", type=Path)
+        if name != "pending":
+            command.add_argument("identifier")
     args = parser.parse_args(argv)
+    if args.command != "serve":
+        try:
+            decide(args.directory, args.command, getattr(args, "identifier", None))
+        except (OSError, ValueError):
+            parser.error("No matching pending request in private directory")
+        return
     hosts = [f"localhost:{args.port}", f"127.0.0.1:{args.port}", *args.allowed_host]
     app = create_app(controller=args.controller, ca_file=args.ca_file,
-                     token_file=args.token_file, hosts=hosts)
+                     token_file=args.token_file, hosts=hosts,
+                     approval_dir=args.approval_dir, controller_token=args.controller_token)
     uvicorn.run(app, host="127.0.0.1", port=args.port, ssl_certfile=args.cert,
                 ssl_keyfile=args.key, access_log=False, proxy_headers=False)
 
