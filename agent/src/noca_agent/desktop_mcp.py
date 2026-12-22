@@ -110,7 +110,8 @@ async def _observe(interaction, name, arguments, approval, identifier):
 async def _type_text(interaction, arguments, controller, token_file, identifier, approval):
     request = await approval.request(controller, identifier, **arguments)
     if not request:
-        return _error("Approval denied, unavailable or expired. Capture the focused window again.")
+        return _error("No input sent. Approval denied, unavailable or expired. "
+                      "Stop now and report this result to the user. Do not retry.")
     target = {key: request[key] for key in ("root_id", "title", "focused")}
     if target not in await _windows(interaction):
         return _error("The target changed. No input was sent.")

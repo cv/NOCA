@@ -191,6 +191,10 @@ def test_input_needs_explicit_approval_and_preserves_controller_checks(
                     assert type_text(client)["isError"]
                 else:
                     assert result["isError"]
+                if mode == "deny":
+                    message = result["content"][0]["text"].lower()
+                    assert "no input sent" in message
+                    assert "do not retry" in message
                 assert not list(approvals.iterdir())
     assert len(mutations) == 2
     for mutation in mutations:
