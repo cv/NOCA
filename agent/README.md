@@ -183,3 +183,48 @@ MCP servers, and target services selected in configuration; models and their
 weights are not bundled. See [container publishing evidence](docs/container-publishing.md)
 for source delivery and [GPL/LGPL usage](compliance/COPYLEFT_USAGE.md) for process
 and linking details.
+
+## Serve desktop observations to another agent
+
+The optional Linux desktop MCP server exposes a single [standalone computer
+controller](../controllers/docs/computer.md) to an external agent. It runs
+without a model, agent loop or browser and terminal services. The existing
+[MCP client](docs/guides/mcp.md) is independent.
+
+1. Run the controller and [issue a separate observer credential](../controllers/docs/computer.md#independent-clients-on-a-standalone-desktop)
+   for each client. The MCP server and controller read the same private
+   registry on this host. Only scoped SHA-256 records issued by the helper
+   are supported. Never give the registry to a client.
+2. Choose the controller's HTTPS origin and CA certificate. Obtain a TLS
+   certificate and private key for the name that MCP clients will verify.
+3. From `agent/`, run the following command with your paths.
+
+```bash
+uv run --frozen --extra desktop python -m noca_agent.desktop_mcp serve \
+  --controller https://localhost:8000 --ca-file /private/controller-ca.pem \
+  --token-file "$NOCA_SERVICE_AUTH_TOKEN_FILE" \
+  --cert /private/mcp-cert.pem --key /private/mcp-key.pem --port 8443
+```
+
+Configure the client for Streamable HTTP at `https://localhost:8443/mcp`.
+Trust the MCP certificate's public CA, verify the hostname and supply
+`Authorization: Bearer <token>` on every request from the client's secret
+store. The server listens only on IPv4 loopback. It accepts Host headers for
+localhost and 127.0.0.1 on the selected port. For a trusted tunnel add
+`--allowed-host desktop.example:8443` and a matching certificate. Browser
+origins are refused. Use the controller's system trust roots by omitting
+`--ca-file`. TLS verification is mandatory on both hops.
+
+- `list_windows({})` returns up to 200 visual windows with `root_id`, `title`
+  and `focused`. Window titles and pixels are untrusted desktop data.
+- `window_screenshot({"root_id": "..."})` returns the selected window's
+  PNG as an MCP image block. Both structured content and a JSON text block
+  include the root ID, state ID, expiration and geometry. The server checks
+  the window list again before capture and verifies image size and digest.
+
+These are the only tools. Direct input calls are refused. The server forwards
+the observer's bearer to the selected controller, preserving the controller's
+authorization and principal checks for both captures and private artifacts.
+Revocation takes effect on the next request. Anyone holding an observer token
+can use the controller's full visual observation scope if they can reach that
+controller. Keep the backend private and use an isolated desktop.

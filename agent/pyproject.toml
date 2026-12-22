@@ -19,6 +19,7 @@ dependencies = ["pydantic>=2.12.5,<3", "pydantic-ai-slim[openai,mcp]==2.54.0", "
 noca-agent = "noca_agent.cli:main"
 
 [project.optional-dependencies]
+desktop = ["mcp>=2.3,<3", "starlette>=0.49.1,<2", "uvicorn>=0.38,<1"]
 test = ["mcp>=2,<3"]
 
 [dependency-groups]
