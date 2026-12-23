@@ -138,6 +138,16 @@ class ComputerInteraction:
             data["idempotency_key"] = idempotency_key
         return await self._request("POST", "/actions", data=data, mutating=True)
 
+    async def list_roots(self, *, windows_only=False, limit=100, query=None, include_transient=False):
+        """List desktop roots with the controller's independent discovery limit of 500."""
+        route = "/accessibility/windows" if windows_only else "/accessibility/roots"
+        params = {"limit": limit}
+        if query is not None:
+            params["query"] = query
+        if include_transient:
+            params["include_transient"] = True
+        return await self._request("GET", route, params=params)
+
     async def accessibility(
         self,
         command: Literal["roots", "windows", "capabilities", "snapshot", "search",
@@ -166,11 +176,10 @@ class ComputerInteraction:
         Pagination uses cursor. Refreshed reads can return a new result_state_id.
         Protected or unsupported fields are not evidence that a value is absent.
         """
-        if command in ("roots", "windows", "capabilities"):
-            params = {"limit": limit} if command != "capabilities" else {}
-            if query is not None and command != "capabilities":
-                params["query"] = query
-            return await self._request("GET", "/accessibility/" + command, params=params)
+        if command in ("roots", "windows"):
+            return await self.list_roots(windows_only=command == "windows", limit=limit, query=query)
+        if command == "capabilities":
+            return await self._request("GET", "/accessibility/capabilities")
         if command == "snapshot":
             if root_id is not None:
                 scope = "root"

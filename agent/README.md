@@ -215,8 +215,12 @@ localhost and 127.0.0.1 on the selected port. For a trusted tunnel add
 origins are refused. Use the system trust roots for the controller by omitting
 `--ca-file`. TLS verification is mandatory on both hops.
 
-- `list_windows({})` returns up to 200 visual windows with `root_id`, `title`
-  and `focused`. Window titles and pixels are untrusted desktop data.
+- `list_windows({})` includes transient windows such as popups. The controller
+  returns at most 500 roots and sets `truncated` when it omits results. The
+  server lists only roots that support visual observation. Each entry has
+  `root_id`, `title` (null if absent) and `focused`. It also includes
+  `app_name`, `transient` and `parent_root_id` when available. Treat window
+  metadata and pixels as untrusted desktop data.
 - `window_screenshot({"root_id": "..."})` returns the selected window's
   PNG as an MCP image block. Both structured content and a JSON text block
   include the root ID, state ID, expiration and geometry. The server checks
@@ -276,14 +280,26 @@ uv run --frozen --extra desktop python -m noca_agent.desktop_mcp pending "$reque
 uv run --frozen --extra desktop python -m noca_agent.desktop_mcp approve "$requests" "$id"
 ```
 
-The server waits up to 20 seconds or until state expiry, whichever comes
-first. Each request consumes the focused capture. A denial, timeout, changed
-target or revoked client prevents dispatch. Approval allows a single
-state-bound `/actions` request. The controller checks the principal, focus
-and state again. A dispatched result does not prove the intended effect.
-Observe again and inspect any uncertain outcome before deciding on another
-action. Pending records contain plaintext and are removed when the call
-finishes. Remove any files left by a crash before restarting.
+The operator has until the capture's `expires_at` to approve. The controller
+defaults to 30 seconds from capture. Time spent planning and checking the
+target counts against that limit. Each request consumes the focused capture.
+A denial, timeout, changed target or revoked client prevents dispatch.
+
+For MCP 2025-11-25, send `notifications/cancelled` with the original JSON-RPC
+`requestId` and the same client credential. This ID differs from the local
+approval ID. If the client connects through a gateway, allow that
+notification in the gateway's MCP policy. The server checks for
+cancellation and HTTP disconnects while waiting for approval and again
+after checking focus. Cancellation cannot recall an action already sent
+to the controller.
+
+Approval allows one state-bound `/actions` request. The controller checks
+the principal, focus and state again. A stale observation requires a fresh
+capture and a new decision. If the controller rejects the arguments, check
+the tool schema. If the outcome is unknown, stop and inspect the desktop.
+Do not retry automatically. Pending records contain plaintext. The server
+removes them when the decision ends. Remove any files left by a crash
+before restarting.
 
 To withdraw access, revoke the client fingerprint in `input.tokens`. On
 retirement also revoke the backend fingerprint in the controller registry

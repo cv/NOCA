@@ -19,7 +19,7 @@ import uvicorn
 
 from .clients import ServiceClients, ServiceError, tls_context
 from .config import ServiceSettings, Settings, http_url
-from .desktop_approval import Approval, decide
+from .desktop_approval import Approval, decide, expired
 from .desktop_credentials import INPUT, OBSERVE, fingerprint, grant, read_tokens, require_private
 from .interaction_models import TypeText
 
@@ -77,21 +77,27 @@ class _Bearer:
         await self.app(scope, receive, send)
 
 
+def _window(root):
+    return {
+        "root_id": root["root_id"], "title": root.get("title"), "focused": root["focused"],
+        **{key: root[key] for key in ("app_name", "transient", "parent_root_id") if key in root},
+    }
+
+
 async def _windows(interaction):
-    listing = await interaction.accessibility("windows", limit=200)
-    return [
-        {"root_id": root["root_id"], "title": root.get("title"), "focused": root["focused"]}
-        for root in listing["data"]["roots"] if "visual_observe" in root["capabilities"]
-    ]
+    listing = await interaction.list_roots(windows_only=True, limit=500, include_transient=True)
+    data = listing["data"]
+    windows = [_window(root) for root in data["roots"] if "visual_observe" in root["capabilities"]]
+    return {"windows": windows, "truncated": data["truncated"]}
 
 
 async def _observe(interaction, name, arguments, approval, identifier):
-    windows = await _windows(interaction)
+    listing = await _windows(interaction)
     if name == "list_windows":
-        return _result({"windows": windows})
+        return _result(listing)
 
     selected = arguments["root_id"]
-    window = next((w for w in windows if w["root_id"] == selected), None)
+    window = next((w for w in listing["windows"] if w["root_id"] == selected), None)
     if not window:
         return _error("Select a visual window returned by list_windows.")
     capture = await interaction.computer(root_id=selected)
@@ -107,16 +113,18 @@ async def _observe(interaction, name, arguments, approval, identifier):
     }, state["screenshot"])
 
 
-async def _type_text(interaction, arguments, controller, token_file, identifier, approval):
-    request = await approval.request(controller, identifier, **arguments)
+async def _type_text(interaction, arguments, controller, token_file, identifier, approval, cancelled):
+    request = await approval.request(controller, identifier, cancelled, **arguments)
     if not request:
-        return _error("No input sent. Approval denied, unavailable or expired. "
+        return _error("No input sent. Approval cancelled, denied, unavailable or expired. "
                       "Stop now and report this result to the user. Do not retry.")
-    target = {key: request[key] for key in ("root_id", "title", "focused")}
-    if target not in await _windows(interaction):
+    listing = await _windows(interaction)
+    if _window(request) not in listing["windows"]:
         return _error("The target changed. No input was sent.")
     # A revocation or rotation while awaiting the operator invalidates approval.
     _admit(token_file, identifier, True)
+    if await cancelled() or expired(request):
+        return _error("Approval cancelled or expired. No input sent. Do not retry.")
     action = TypeText(action="type_text", target={"focused": True}, text=request["text"])
     result = await interaction.computer_action(
         request["state_id"], [action], idempotency_key=request["id"],
@@ -124,7 +132,7 @@ async def _type_text(interaction, arguments, controller, token_file, identifier,
     outcome, = result["data"]["results"]
     if (outcome["execution"]["status"] != "dispatched" or not outcome["dispatched"]
             or outcome["cleanup"]["status"] not in ("not_needed", "completed")):
-        return _error("Dispatch or cleanup incomplete. Inspect the desktop before any retry.")
+        return _error("Dispatch or cleanup incomplete. Inspect the desktop. Do not retry.")
     return _result({"execution": "dispatched", "state_id": request["state_id"]})
 
 
@@ -135,7 +143,7 @@ def create_app(*, controller, ca_file, token_file, hosts, transport=None,
         raise ValueError("The computer controller requires HTTPS")
     trust = tls_context(ca_file)
     tools = [
-        _tool("list_windows", "List visual windows and identify the focused one."),
+        _tool("list_windows", "List up to 500 visual windows and popups with focus. Check truncated for omissions."),
         _tool("window_screenshot", "Capture a selected window using its exact list_windows root_id.",
               root_id={"type": "string", "minLength": 1, "maxLength": 256}),
     ]
@@ -150,6 +158,31 @@ def create_app(*, controller, ca_file, token_file, hosts, transport=None,
             text={"type": "string", "minLength": 1, "maxLength": 80, "not": {"pattern": "[^ -~]"}},
         ))
     schemas = {tool.name: Draft202012Validator(tool.input_schema) for tool in tools}
+
+    # Each HTTP POST has its own MCP dispatcher. Correlate only the active
+    # input call, including the time spent rechecking focus after approval.
+    active_input: dict[tuple[str, int | str], bool] = {}
+
+    async def cancel(context, params):
+        client = fingerprint(context.request.headers["authorization"].removeprefix("Bearer "))
+        key = (client, params.request_id)
+        if key in active_input:
+            active_input[key] = True
+
+    async def type_text(context, interaction, identifier, arguments):
+        if active_input:
+            return _error("An input request is already active. Do not retry.")
+        key = (identifier, context.request_id)
+        active_input[key] = False
+
+        async def cancelled():
+            return await context.request.is_disconnected() or active_input[key]
+
+        try:
+            return await _type_text(interaction, arguments, controller, token_file,
+                                    identifier, approval, cancelled)
+        finally:
+            del active_input[key]
 
     async def discover(context, params):
         return types.ListToolsResult(tools=tools)
@@ -176,13 +209,25 @@ def create_app(*, controller, ca_file, token_file, hosts, transport=None,
             connection = transport or httpx2.AsyncHTTPTransport(verify=trust, trust_env=False)
             async with ServiceClients(settings, transport=connection) as clients:
                 if approval and params.name == "type_text":
-                    return await _type_text(clients.interaction, arguments, controller,
-                                            token_file, identifier, approval)
+                    return await type_text(context, clients.interaction, identifier, arguments)
                 return await _observe(clients.interaction, params.name, arguments, approval, identifier)
-        except (ServiceError, ModelRetry, KeyError, TypeError, ValueError, OSError):
-            return _error("Desktop request failed. Inspect fresh state before any retry.")
+        except ModelRetry as error:
+            # The interaction client supplies guidance for recognized controller rejections.
+            return _error(error.message)
+        except ServiceError as error:
+            if error.uncertain:
+                return _error("Input outcome unknown. Inspect the desktop. Do not retry.")
+            return _error("Desktop service unavailable or request refused. Stop and report "
+                          "the failure to the user. Do not retry.")
+        except (KeyError, TypeError, ValueError, OSError):
+            return _error("Desktop request failed. Inspect the desktop and report the failure. "
+                          "Do not retry.")
 
     server = Server("NOCA desktop", on_list_tools=discover, on_call_tool=call)
+    if approval:
+        server.add_notification_handler(
+            "notifications/cancelled", types.CancelledNotificationParams, cancel,
+        )
     app = server.streamable_http_app(
         stateless_http=True, json_response=True, max_request_body_size=64 * 1024,
         transport_security=TransportSecuritySettings(allowed_hosts=hosts),

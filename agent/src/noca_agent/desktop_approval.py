@@ -30,14 +30,17 @@ def decide(directory: Path, command: str, identifier: str | None):
     request.rename(request.with_suffix(suffix))
 
 
+def expired(capture):
+    return datetime.fromisoformat(capture["expires_at"]).timestamp() <= time.time()
+
+
 class Approval:
-    """Keep just the latest focused capture and at most one pending decision."""
+    """Consume the latest focused capture for a single operator decision."""
 
     def __init__(self, directory: Path):
         require_private(directory, directory=True)
         self.directory = directory
         self.capture = None
-        self.busy = False
 
     def remember(self, header, window, client):
         self.capture = None
@@ -47,15 +50,12 @@ class Approval:
                 "expires_at": header["expires_at"], "client": client,
             }
 
-    async def request(self, controller, client, state_id, text):
+    async def request(self, controller, client, cancelled, state_id, text):
         capture = self.capture
-        if (self.busy or not capture or capture["client"] != client
-                or capture["state_id"] != state_id):
+        if not capture or capture["client"] != client or capture["state_id"] != state_id:
             return None
         self.capture = None
-        expiry = datetime.fromisoformat(capture["expires_at"]).timestamp()
-        deadline = min(time.time() + 20, expiry)
-        if deadline <= time.time():
+        if expired(capture):
             return None
         require_private(self.directory, directory=True)
         identifier = secrets.token_hex(16)
@@ -67,14 +67,13 @@ class Approval:
         pending = self.directory / (identifier + ".pending")
         approved = pending.with_suffix(".approved")
         denied = pending.with_suffix(".denied")
-        self.busy = True
         try:
             with tempfile.NamedTemporaryFile(mode="w", dir=self.directory, encoding="ascii",
                                              delete_on_close=False) as staging:
                 staging.write(encoded)
                 staging.close()
                 Path(staging.name).rename(pending)
-            while time.time() < deadline:
+            while not expired(capture) and not await cancelled():
                 if denied.exists():
                     return None
                 if approved.exists():
@@ -84,6 +83,5 @@ class Approval:
                 await asyncio.sleep(0.1)
             return None
         finally:
-            self.busy = False
             for path in (pending, approved, denied):
                 path.unlink(missing_ok=True)
